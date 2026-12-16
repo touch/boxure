@@ -1,0 +1,25 @@
+{:paths ["src" "target/classes"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+        org.ow2.asm/asm {:mvn/version "9.6"}
+        ;; Runtime dependency: a box still reads the boxed app's project.clj.
+        leiningen-core/leiningen-core {:mvn/version "2.12.0"
+                                       :exclusions [org.clojure/clojure]}
+        classlojure/classlojure {:mvn/version "0.6.6"
+                                 :exclusions [org.clojure/clojure]}
+        org.apache.maven.wagon/wagon-provider-api {:mvn/version "3.5.3"}
+        org.apache.maven.wagon/wagon-http {:mvn/version "3.5.3"}
+        commons-io/commons-io {:mvn/version "2.11.0"}}
+ :aliases
+ {;; clojure -T:build test
+  ;; clojure -T:build test :ns boxure.agent-test
+  ;; clojure -T:build jar
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}}
+          :ns-default build}
+  :test {:extra-paths ["test"]
+         :extra-deps {io.github.cognitect-labs/test-runner
+                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+         :main-opts ["-m" "cognitect.test-runner"]
+         :exec-fn cognitect.test-runner.api/test
+         :jvm-opts ["-XX:+UseConcMarkSweepGC"
+                    "-XX:+CMSClassUnloadingEnabled"
+                    "-Dclojure.compiler.warn-on-reflection=true"]}}}

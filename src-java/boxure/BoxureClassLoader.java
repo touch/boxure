@@ -1,33 +1,23 @@
 package boxure;
 
+import boxure.agent.BoxureAgent;
+import boxure.agent.Runtime;
 import clojure.lang.DynamicClassLoader;
 import clojure.lang.RT;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Field;
-import java.lang.reflect.Array;
+
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
 import java.net.URL;
-import java.net.URLClassLoader;
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.regex.Pattern;
-import java.util.Arrays;
-
-
 
 public class BoxureClassLoader extends DynamicClassLoader {
 
-  static {
-      registerAsParallelCapable();
-  }
-
   public final static String ISOLATE =
-    "clojure[./]lang[./]Agent.*"  // We want a threadpool per boxure instance.
+    "clojure[./]lang[./]Agent.*"  // Separate Agent class, so its static pools are not the host's.
 
-    // All Clojure functions that are loaded by Boxure need to be redefined,
-    // such that they use the isolated classes.
+    // Clojure namespaces the box must load for itself. clojure.core stays shared.
     + "|clojure[./]main.*"
     + "|clojure[./]edn.*"
     + "|clojure[./]walk.*"
@@ -47,96 +37,130 @@ public class BoxureClassLoader extends DynamicClassLoader {
     + "|classlojure[./]core.*"
     + "|pedantic.*"
     + "|compile__stub.*"
+    // The host REPL already has a user namespace. Each box gets its own.
+    + "|user([.$/_].*)?"
     ;
 
-
-  private final String userIsolate;
   private final boolean logging;
+  private final Pattern isolatePattern;
 
   public BoxureClassLoader(final URL[] urls, final ClassLoader parent, final String userIsolate,
                            final boolean logging) {
-    super(urls, parent, new clojure.lang.LoaderContext());
-    this.userIsolate = userIsolate;
+    super(parent);
+    if (urls != null) {
+      for (URL url : urls) {
+        addURL(url);
+      }
+    }
     this.logging = logging;
+    this.isolatePattern = compileIsolate(userIsolate);
+    addRuntimeClojure();
+    BoxureAgent.ensureInstalled();
+    Runtime.register(this, isolatePattern);
   }
 
+  /**
+   * Isolated names such as clojure.main are loaded by this loader only.
+   * The boxed project often does not ship its own Clojure, so the jar that
+   * defined the host runtime has to be on this classpath too. The classes
+   * are still defined here, not reused from the host loader.
+   */
+  private void addRuntimeClojure() {
+    java.security.ProtectionDomain domain = clojure.lang.RT.class.getProtectionDomain();
+    if (domain == null || domain.getCodeSource() == null) {
+      return;
+    }
+    URL location = domain.getCodeSource().getLocation();
+    if (location == null) {
+      return;
+    }
+    for (URL existing : getURLs()) {
+      if (existing.sameFile(location)) {
+        return;
+      }
+    }
+    addURL(location);
+  }
+
+  private static Pattern compileIsolate(String userIsolate) {
+    String pattern = ISOLATE;
+    if (userIsolate != null && userIsolate.length() > 0) {
+      pattern = pattern + "|" + userIsolate;
+    }
+    return Pattern.compile(pattern);
+  }
+
+  private boolean isolated(String name) {
+    return isolatePattern.matcher(name).matches();
+  }
 
   /**
-   * Process:
-   * 1. Check if it is already loaded by this classloader, if so return it.
-   * 2. Check if the class needs to be loaded in isolation. If so, try
-   *    to load the class here, or fail.
-   * 3. Try to load the class in the normal way (parent first).
+   * 1. Return a class this loader, or this box's in-memory cache, already has.
+   * 2. Isolated names are loaded from this loader only.
+   * 3. Everything else is parent-first. A shared __init class is initialized
+   *    with its defining loader as the context class loader, so its namespace
+   *    is registered on that loader's context (the host) and this box sees it
+   *    by delegation.
    */
   protected Class<?> loadClass(final String name, final boolean resolve)
-    throws ClassNotFoundException {
+      throws ClassNotFoundException {
 
-    Class<?> clazz = super.findLoadedClass(name);
-    if (clazz == null) clazz = DynamicClassLoader.findInMemoryClass(context, name);
+    Class<?> clazz = findLoadedClass(name);
+    if (clazz == null) {
+      clazz = Runtime.findInMemoryClass(this, name);
+    }
     if (clazz != null) {
-      if (logging) {
-        log("[Boxure returning already loading class: "+ name +"]");
-        if (this != clazz.getClassLoader() && name.endsWith(RT.LOADER_SUFFIX)) {
-          Object injected = context.injectNamespaces(clojure.lang.LoaderContext.ROOT, name.substring(0, name.length() - RT.LOADER_SUFFIX.length()));
-          log("  [injected outer namespaces: "+ injected +"]");
-        }
-      }
+      if (logging) log("[Boxure returning already loaded class: " + name + "]");
+      if (resolve) resolveClass(clazz);
       return clazz;
     }
 
-    if (name.matches(ISOLATE) || name.matches(userIsolate)) {
+    if (isolated(name)) {
       try {
-        final Class<?> isoClazz = super.findClass(name);
-        if (logging) log("[Boxure loading class "+ name +" in isolation]");
+        final Class<?> isoClazz = findClass(name);
+        if (logging) log("[Boxure loading class " + name + " in isolation]");
+        if (resolve) resolveClass(isoClazz);
         return isoClazz;
       } catch (ClassNotFoundException cnfe) {
-        if (logging) log("[Boxure could not load class "+ name +" in isolation]");
+        if (logging) log("[Boxure could not load class " + name + " in isolation]");
         throw cnfe;
       }
-    } else {
-      try {
-        if (logging) log("[Boxure loading class "+ name +" by normal classloading.]");
-        final Class<?> superClazz = super.loadClass(name, resolve);
-        if (this != superClazz.getClassLoader()) {
-          if (logging) log("  |- class was loaded outside box, (need to resolve? " + resolve + ") by: "+ superClazz.getClassLoader());
-          if (logging) log("  |- current context ClassLoader: "+ Thread.currentThread().getContextClassLoader());
-          if (name.endsWith(RT.LOADER_SUFFIX)) {
-            // This is pre-compiled Clojure class that needs to be initialized in the ROOT context,
-            // in order to create the Namespace object(s) related to this class.
-            if (!resolve) {
-              ClassLoader cl = Thread.currentThread().getContextClassLoader();
-              Thread.currentThread().setContextClassLoader(superClazz.getClassLoader());
-              if (logging) log("  [forcing initialization in ROOT]");
-              try {
-                Class.forName(name, true, superClazz.getClassLoader());
-              } finally {
-                Thread.currentThread().setContextClassLoader(cl);
-              }
-            }
-            // Inject the required Namespace into the current loader context, otherwise we get:
-            // java.lang.ExceptionInInitializerError Caused by: 'No namespace: ... found'
-            Object injected = context.injectNamespaces(clojure.lang.LoaderContext.ROOT, name.substring(0, name.length() - RT.LOADER_SUFFIX.length()));
-            if (logging) log("  [injected outer namespaces: "+ injected +"]");
-          }
+    }
+
+    try {
+      if (logging) log("[Boxure loading class " + name + " by normal classloading.]");
+      final Class<?> delegated = super.loadClass(name, false);
+      if (this != delegated.getClassLoader() && name.endsWith(RT.LOADER_SUFFIX)) {
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(delegated.getClassLoader());
+        if (logging) log("  [initializing " + name + " on its defining loader]");
+        try {
+          Class.forName(name, true, delegated.getClassLoader());
+        } finally {
+          Thread.currentThread().setContextClassLoader(previous);
         }
-        return superClazz;
-      } catch (ClassNotFoundException cnfe2) {
-        if (logging) log("[Boxure could not load "+ name +" by normal classloading]");
-        throw cnfe2;
       }
+      if (resolve) resolveClass(delegated);
+      return delegated;
+    } catch (ClassNotFoundException cnfe) {
+      if (logging) log("[Boxure could not load " + name + " by normal classloading]");
+      throw cnfe;
     }
   }
 
-
   public URL getResource(String name) {
-    if (name.matches(ISOLATE) || name.matches(userIsolate)) {
-      final URL resource = super.findResource(name);
-      if (logging) log("[Boxure loading resource "+ name +" in isolation]");
+    if (isolated(name)) {
+      final URL resource = findResource(name);
+      if (logging) log("[Boxure loading resource " + name + " in isolation]");
       return resource;
-    } else {
-      if (logging) log("[Boxure loading resource "+ name +" checking parent first]");
-      return super.getResource(name);
     }
+    if (logging) log("[Boxure loading resource " + name + " checking parent first]");
+    return super.getResource(name);
+  }
+
+  public void close() throws java.io.IOException {
+    Runtime.unregister(this);
+    super.close();
   }
 
   private void log(final String msg) {
@@ -146,7 +170,7 @@ public class BoxureClassLoader extends DynamicClassLoader {
       } catch (Exception e) {
         System.out.println(e.getMessage());
         e.printStackTrace();
-        System.out.println(msg.toString());
+        System.out.println(msg);
       }
     }
   }
@@ -190,26 +214,17 @@ public class BoxureClassLoader extends DynamicClassLoader {
 
   public static void cleanThreadLocals(Thread thread) {
     try {
-      // Get a reference to the thread locals table of the current thread
       Object threadLocalTable = threadLocalsField.get(thread);
 
       if (threadLocalTable != null) {
-        // Get a reference to the array holding the thread local variables inside the
-        // ThreadLocalMap of the current thread
         Object table = tableField.get(threadLocalTable);
 
-        // The key to the ThreadLocalMap is a WeakReference object. The referent field of this
-        // object is a reference to the actual ThreadLocal variable
-        for (int i=0; i < Array.getLength(table); i++) {
-          // Each entry in the table array of ThreadLocalMap is an Entry object
-          // representing the thread local reference and its value
-          Reference entry = (Reference)Array.get(table, i);
+        for (int i = 0; i < Array.getLength(table); i++) {
+          Reference entry = (Reference) Array.get(table, i);
           if (entry != null) {
-            // Get a reference to the thread local object and remove it from the table
-            ThreadLocal threadLocal = (ThreadLocal)referentField.get(entry);
-            if (threadLocal != null) threadLocal.remove(); // somehow can be null sometimes!
+            ThreadLocal threadLocal = (ThreadLocal) referentField.get(entry);
+            if (threadLocal != null) threadLocal.remove();
 
-            // Clean the entry.
             if (entryField == null) {
               entryField = entry.getClass().getDeclaredField("value");
               entryField.setAccessible(true);
@@ -219,8 +234,7 @@ public class BoxureClassLoader extends DynamicClassLoader {
           }
         }
       }
-    } catch(Exception e) {
-      // We will tolerate an exception here and just log it
+    } catch (Exception e) {
       throw new IllegalStateException(e);
     }
   }

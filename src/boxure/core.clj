@@ -140,6 +140,25 @@
         (finally (clojure.lang.Var/resetThreadBindingFrame frame#)))))
 
 
+(defn- set-prefer-table!
+  "Install a multimethod prefer table. The forked Clojure exposed this as
+  .setPreferTable. Stock Clojure keeps the table in a private field."
+  [^clojure.lang.MultiFn multifn table]
+  (let [^java.lang.reflect.Method setter
+        (some (fn [^java.lang.reflect.Method method]
+                (when (= "setPreferTable" (.getName method))
+                  method))
+              (.getMethods clojure.lang.MultiFn))]
+    (if setter
+      (.invoke setter multifn (into-array Object [table]))
+      (let [^java.lang.reflect.Field prefer (.getDeclaredField clojure.lang.MultiFn "preferTable")
+            ^java.lang.reflect.Field cache (.getDeclaredField clojure.lang.MultiFn "methodCache")]
+        (.setAccessible prefer true)
+        (.setAccessible cache true)
+        (.set prefer multifn table)
+        (.set cache multifn clojure.lang.PersistentHashMap/EMPTY)))))
+
+
 (defn boxure
   "Creat a new box, based on a parent classloader and a File to the
   JAR or directory one wants to load. The JAR or directory must
@@ -168,6 +187,7 @@
   :profiles - A vector of profile keywords, which is used when reading
   the project map from the project.clj file. Defaults to [:default]."
   [options parent-cl file]
+  (boxure.agent.BoxureAgent/ensureInstalled)
   (let [project (file-project file (or (:profiles options) [:default]))
         dependencies (when (:resolve-dependencies options)
                        (map #(.getAbsolutePath ^File %)
@@ -185,16 +205,20 @@
                   #'clojure.core/*use-context-classloader* true
                   #'clojure.core/*loaded-libs* loaded}
         frame (let [cur-frame (clojure.lang.Var/getThreadBindingFrame)]
-                (clojure.lang.Var/resetThreadBindingFrame empty-bindings-frame)
-                (let [f (with-classloader box-cl
-                          (clojure.core/push-thread-bindings bindings)
-                          (require 'clojure.main)
-                          (clojure.main/with-bindings
-                            (in-ns 'user)
-                            (refer 'clojure.core)
-                            (clojure.lang.Var/cloneThreadBindingFrame)))]
-                  (clojure.lang.Var/resetThreadBindingFrame cur-frame)
-                  f))]
+                (try
+                  (clojure.lang.Var/resetThreadBindingFrame empty-bindings-frame)
+                  (with-classloader box-cl
+                    (clojure.core/push-thread-bindings bindings)
+                    (require 'clojure.main)
+                    (clojure.main/with-bindings
+                      (in-ns 'user)
+                      (refer 'clojure.core)
+                      (clojure.lang.Var/cloneThreadBindingFrame)))
+                  (finally
+                    ;; The empty frame has no parent. Restoring is what keeps
+                    ;; the caller's with-bindings pop from throwing
+                    ;; "Pop without matching push".
+                    (clojure.lang.Var/resetThreadBindingFrame cur-frame))))]
     (Boxure. (:name project) box-cl project frame)))
 
 
@@ -218,7 +242,7 @@
          (remove (comp is-loaded-by-classloader? key))
          (map (fn [[k v]] [k (set (remove is-loaded-by-classloader? v))]))
          (into (hash-map))
-         (.setPreferTable multifn))
+         (set-prefer-table! multifn))
     (doseq [[k v] (methods multifn)]
       (when (is-loaded-by-classloader? k)
         (remove-method multifn k))
