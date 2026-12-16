@@ -3,7 +3,7 @@
   (:require [clojure.tools.build.api :as b]))
 
 (def lib 'boxure/boxure)
-(def version "0.2.0-SNAPSHOT")
+(def version "1.12.6-SNAPSHOT")
 (def class-dir "target/classes")
 (def jar-file (format "target/%s-%s.jar" (name lib) version))
 
