@@ -1,6 +1,7 @@
 (ns build
   (:refer-clojure :exclude [test])
-  (:require [clojure.tools.build.api :as b]))
+  (:require [clojure.tools.build.api :as b]
+            [deps-deploy.deps-deploy :as dd]))
 
 (def lib 'boxure/boxure)
 (def version "1.12.6-SNAPSHOT")
@@ -14,6 +15,8 @@
    "Agent-Class" "boxure.agent.BoxureAgent"
    "Can-Redefine-Classes" "true"
    "Can-Retransform-Classes" "true"})
+
+(def reposilite-id "reposilite.onlinetouch.eu")
 
 (defn clean [_]
   (b/delete {:path "target"}))
@@ -56,3 +59,18 @@
         {:keys [exit]} (b/process cmd)]
     (when-not (zero? exit)
       (throw (ex-info (str "Tests failed with exit code " exit) {:exit exit})))))
+
+(defn deploy
+  "Build the jar and publish it to Reposilite.
+  deps-deploy reads the server password from ~/.m2/settings.xml when given
+  the repository id. Its deploy function then ignores that result, so pass
+  the resolved repository map."
+  [_]
+  (jar nil)
+  (let [repository (:repository (@#'deps-deploy.deps-deploy/preprocess-options
+                                 {:repository reposilite-id}))]
+    (dd/deploy {:installer :remote
+                :sign-releases? false
+                :artifact jar-file
+                :pom-file (b/pom-path {:lib lib :class-dir class-dir})
+                :repository repository})))

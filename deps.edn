@@ -9,11 +9,15 @@
         org.apache.maven.wagon/wagon-provider-api {:mvn/version "3.5.3"}
         org.apache.maven.wagon/wagon-http {:mvn/version "3.5.3"}
         commons-io/commons-io {:mvn/version "2.11.0"}}
+ :mvn/repos {"reposilite.onlinetouch.eu" {:url "https://reposilite.onlinetouch.eu/repository/onlinetouch"}}
  :aliases
- {;; clojure -T:build test
+ {  ;; clojure -T:build test
   ;; clojure -T:build test :ns boxure.agent-test
   ;; clojure -T:build jar
-  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}}
+  ;; clojure -T:build deploy
+  ;; Deploy uses the reposilite.onlinetouch.eu server in ~/.m2/settings.xml.
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}
+                 slipset/deps-deploy {:mvn/version "0.2.5"}}
           :ns-default build}
   :test {:extra-paths ["test"]
          :extra-deps {io.github.cognitect-labs/test-runner
